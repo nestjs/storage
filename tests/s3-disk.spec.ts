@@ -533,6 +533,7 @@ describe('S3Disk', () => {
       [{ kmsKeyId: 'k' }, '`kmsKeyId`'],
       [{ serverSideEncryption: 'rot13' as never }, '`serverSideEncryption`'],
       [{ prefix: '../x/' }, '`prefix`'],
+      [{ prefix: 'tenants/..' }, '`prefix`'],
       [{ timeout: '5 sec' as never }, '`timeout`'],
       [{ retry: { attempts: 0 } }, '`retry.attempts`'],
       [{ region: 'EU West' }, '`region`'],

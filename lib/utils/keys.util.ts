@@ -60,6 +60,16 @@ export function assertValidPrefix(prefix: unknown): asserts prefix is string {
   assertValidKey(prefix.endsWith('/') ? prefix.slice(0, -1) : prefix);
 }
 
+/**
+ * A `list()` prefix matches the start of a key, so its last segment may be the start of a name:
+ * `.` starts `.env` and `..` starts `..hidden`. A disk never uses that segment as a folder.
+ */
+export function assertValidListPrefix(prefix: unknown): asserts prefix is string {
+  const last = typeof prefix === 'string' ? basename(prefix) : '';
+  // Check the shortest key that starts with the prefix: `a/..` starts `a/..x`
+  assertValidPrefix(last === '.' || last === '..' ? `${prefix}x` : prefix);
+}
+
 /** RFC 3986 unreserved characters stay; everything else is percent-encoded as UTF-8. */
 export function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);

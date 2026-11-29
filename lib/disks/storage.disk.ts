@@ -23,7 +23,7 @@ import { toMs } from '../utils/duration.util.js';
 import type { Duration } from '../interfaces/duration.interface.js';
 import { StorageError } from '../errors/storage.error.js';
 import { StorageFileNotFoundError } from '../errors/storage-file-not-found.error.js';
-import { assertValidKey, assertValidPrefix, basename, encodeKeyPath } from '../utils/keys.util.js';
+import { assertValidKey, assertValidListPrefix, basename, encodeKeyPath } from '../utils/keys.util.js';
 import { type SignedUrlQuery, UrlSigner } from '../utils/url-signer.util.js';
 import type { StorageSignedUrlClaims } from '../interfaces/storage-signed-url.interface.js';
 
@@ -195,7 +195,7 @@ export abstract class StorageDisk {
   /** One page of files, in key order. */
   async list(options: StorageListOptions = {}): Promise<StorageListPage> {
     const prefix = options.prefix ?? '';
-    assertValidPrefix(prefix);
+    assertValidListPrefix(prefix);
 
     const limit = options.limit ?? 1000;
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {

@@ -492,6 +492,16 @@ describe.each(disks)('%s', (name, create) => {
       expect((await disk.list({ prefix: 'nothing/' })).entries).toEqual([]);
     });
 
+    it('matches a prefix whose last segment is "." or "..", the start of a name', async () => {
+      for (const key of ['.env', 'docs/.env', 'docs/..b']) {
+        await disk.put(key, key);
+      }
+
+      expect((await disk.list({ prefix: '.' })).entries.map((e) => e.key)).toEqual(['.env']);
+      expect((await disk.list({ prefix: 'docs/.' })).entries.map((e) => e.key)).toEqual(['docs/..b', 'docs/.env']);
+      expect((await disk.list({ prefix: 'docs/..' })).entries.map((e) => e.key)).toEqual(['docs/..b']);
+    });
+
     it('pages with a cursor', async () => {
       const seen: string[] = [];
       let cursor: string | undefined;
@@ -521,6 +531,10 @@ describe.each(disks)('%s', (name, create) => {
       await expect(disk.list({ limit: 0 })).rejects.toThrow(TypeError);
       await expect(disk.list({ limit: 1001 })).rejects.toThrow(TypeError);
       await expect(disk.list({ prefix: '../' })).rejects.toThrow(StorageInvalidKeyError);
+      // Only the last segment of a prefix may be "." or "..": the earlier ones name folders
+      for (const prefix of ['../a', 'a/../b', 'a/./', './a', 'a/../..']) {
+        await expect(disk.list({ prefix })).rejects.toThrow(StorageInvalidKeyError);
+      }
     });
   });
 
