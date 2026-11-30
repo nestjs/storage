@@ -356,8 +356,8 @@ export class S3Disk extends StorageDisk {
   }
 
   /**
-   * The parts uploaded so far, in ascending order, for a client that resumes an upload (Uppy's
-   * `listParts`). Throws `StorageMultipartUploadError` (status 404) when the upload is gone.
+   * The parts uploaded so far, in ascending order, for a client that resumes an upload. Throws
+   * `StorageMultipartUploadError` (status 404) when the upload is gone.
    */
   async listUploadedParts(
     key: string,
