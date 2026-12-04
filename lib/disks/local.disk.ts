@@ -247,7 +247,8 @@ export class LocalDisk extends StorageDisk {
    * It decides from the file system alone, so writes from other processes are safe.
    */
   private async removeStaleSidecars(key: string, target: string): Promise<void> {
-    // TODO: remove after 0.1, with readLegacySidecar()
+    // Kept for the whole of 1.x, with readLegacySidecar(): a file is moved off its 0.0.x sidecar
+    // only when its key is written again
     await rm(this.legacySidecarPath(key), { force: true });
 
     const dir = this.sidecarDir(key);
@@ -624,8 +625,10 @@ export class LocalDisk extends StorageDisk {
     return sidecar && !inFlight ? storedFields(sidecar) : undefined;
   }
 
-  // TODO: remove after 0.1, with the legacy removal in removeStaleSidecars()
-  /** A 0.0.x sidecar: one per key, flat, and tied to the file's etag by its `for` field. */
+  /**
+   * A 0.0.x sidecar (up to 0.0.3): one per key, flat, and tied to the file's etag by its `for`
+   * field. Read for the whole of 1.x, since files nobody writes again keep theirs.
+   */
   private async readLegacySidecar(key: string, stats: Stats): Promise<Sidecar | undefined> {
     const legacy = await readSidecarFile(this.legacySidecarPath(key));
     return legacy?.for === etagOf(stats) ? storedFields(legacy) : undefined;
