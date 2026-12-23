@@ -32,6 +32,7 @@ export interface S3DiskOptions extends Omit<StorageDiskOptions, 'signedUrls'> {
    * The service endpoint, for S3-compatible stores: `https://<account>.r2.cloudflarestorage.com`,
    * `http://localhost:9000` (MinIO), `https://s3.<region>.backblazeb2.com`,
    * `https://storage.googleapis.com`. Default: AWS's regional endpoint.
+   * A proxy in front of the store may compress its answers: files are read as they are stored.
    */
   endpoint?: string | URL;
   /**
