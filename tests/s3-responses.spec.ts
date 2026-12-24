@@ -353,6 +353,35 @@ describe('S3Disk requests', () => {
     });
   });
 
+  it('asks again without an encoding when an answer is compressed, in a header it does not sign', async () => {
+    const { disk: s3, calls } = disk((call) =>
+      call.headers['accept-encoding'] === 'identity'
+        ? ok({ 'content-length': '5', etag: '"e"' }, 'plain')
+        : ok({ 'content-encoding': 'br', etag: 'W/"e"' }),
+    );
+    expect(await s3.getText('a.txt')).toBe('plain');
+    expect(await s3.stat('a.txt')).toMatchObject({ size: 5, etag: '"e"' });
+
+    expect(calls.map((call) => call.headers['accept-encoding'])).toEqual([
+      undefined,
+      'identity',
+      undefined,
+      'identity',
+    ]);
+    expect(calls[1].headers.authorization).not.toContain('accept-encoding');
+  });
+
+  it('refuses to stream an object stored encoded that is decoded on the way, without its length', async () => {
+    // What Google Cloud Storage answers for an object stored with gzip
+    const { disk: s3 } = disk((call) =>
+      call.headers['accept-encoding'] === 'identity'
+        ? ok({ etag: 'W/"e"' }, 'decoded')
+        : ok({ 'content-encoding': 'gzip', 'content-length': '9', etag: '"e"' }),
+    );
+    await expect(s3.get('app.js')).rejects.toThrow('Content-Encoding: gzip');
+    expect(await s3.stat('app.js')).toMatchObject({ size: 9, etag: '"e"' });
+  });
+
   it('reads a file from the response headers', async () => {
     const { disk: s3 } = disk(() =>
       ok(

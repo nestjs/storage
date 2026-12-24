@@ -58,6 +58,8 @@ interface RequestInit {
   stream?: boolean;
   /** The disk key to name in a `StorageFileNotFoundError` for a 404. */
   notFoundKey?: string;
+  /** Default: what fetch accepts (gzip, deflate...). */
+  acceptEncoding?: string;
   /** S3 may answer 200 and still report an error in the body: checked before a retry is decided. */
   errorInBody?: boolean;
   signal?: AbortSignal;
@@ -609,7 +611,7 @@ export class S3Disk extends StorageDisk {
       throw new StorageRangeNotSatisfiableError(key, undefined);
     }
 
-    const res = await this.send({
+    const res = await this.sendRead({
       operation: 'GetObject',
       method: 'GET',
       key: this.prefix + key,
@@ -623,8 +625,8 @@ export class S3Disk extends StorageDisk {
 
     // fetch decodes a gzip/br/deflate body on the way, so the bytes would no longer match
     // `size` (a download would be cut short); the object can't be streamed as it is stored.
-    const encoding = res.headers.get('content-encoding');
-    if (encoding && encoding.toLowerCase() !== 'identity') {
+    const encoding = contentEncoding(res);
+    if (encoding) {
       body.destroy();
       throw new StorageError(
         `"${key}" is stored with Content-Encoding: ${encoding}, which this disk can't stream as stored ` +
@@ -645,7 +647,7 @@ export class S3Disk extends StorageDisk {
   }
 
   protected async headObject(key: string, options?: StorageSignalOptions): Promise<StorageFile> {
-    const res = await this.send({
+    const res = await this.sendRead({
       operation: 'HeadObject',
       method: 'HEAD',
       key: this.prefix + key,
@@ -775,6 +777,26 @@ export class S3Disk extends StorageDisk {
     return new URL(`${origin}/${this.pathStyle ? `${this.bucket}/${path}` : path}${search}`);
   }
 
+  /**
+   * A request for a file or its details. fetch accepts gzip, so a proxy in front of the store may compress a file that
+   * is stored plain, which changes its length and ETag: an encoded answer is asked for again without an encoding.
+   */
+  private async sendRead(init: RequestInit): Promise<Response> {
+    const res = await this.send(init);
+    if (!contentEncoding(res)) {
+      return res;
+    }
+    await res.body?.cancel();
+
+    const plain = await this.send({ ...init, acceptEncoding: 'identity' });
+    if (!contentEncoding(plain) && plain.headers.has('content-length')) {
+      return plain;
+    }
+    // The object itself is stored encoded. Without a length, it was decoded on the way (Google Cloud Storage does)
+    await plain.body?.cancel();
+    return res;
+  }
+
   /** One request, signed and retried. Resolves with a 2xx response; throws the mapped error otherwise. */
   private async send(init: RequestInit): Promise<Response> {
     const url = this.objectUrl(init.key, init.query ?? []);
@@ -810,6 +832,10 @@ export class S3Disk extends StorageDisk {
       credentials: await this.credentials(),
       region: this.region,
     });
+    if (init.acceptEncoding !== undefined) {
+      // Not signed: a proxy may rewrite it
+      headers['accept-encoding'] = init.acceptEncoding;
+    }
 
     const controller = new AbortController();
     const timer =
@@ -969,6 +995,12 @@ function fileFromHeaders(key: string, headers: Headers): StorageFile {
     contentDisposition: headers.get('content-disposition') ?? undefined,
     metadata,
   };
+}
+
+/** The encoding of a response's body, or `undefined` for none. */
+function contentEncoding(res: Response): string | undefined {
+  const encoding = res.headers.get('content-encoding');
+  return encoding && encoding.toLowerCase() !== 'identity' ? encoding : undefined;
 }
 
 function throwIfErrorDocument(xml: string, operation: string, res: Response) {

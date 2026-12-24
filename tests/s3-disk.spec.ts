@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
+import { createServer, request } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
+import { createGzip } from 'node:zlib';
 import {
   S3Disk,
   type S3DiskOptions,
@@ -50,6 +53,33 @@ const errorOf = (run: () => unknown) =>
       (error: unknown) => error,
     );
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+
+/** A reverse proxy that compresses what it forwards when the client accepts gzip, as Caddy's `encode` does. */
+async function compressingProxy(port: number) {
+  const server = createServer((req, res) => {
+    const { method, url: path, headers } = req;
+    const forwarded = request({ host: '127.0.0.1', port, method, path, headers }, (answer) => {
+      const gzip = /gzip/.test(String(headers['accept-encoding'])) && answer.statusCode === 200;
+      if (!gzip) {
+        res.writeHead(answer.statusCode!, answer.headers);
+        return answer.pipe(res);
+      }
+      const { 'content-length': _, ...rest } = answer.headers;
+      res.writeHead(200, { ...rest, 'content-encoding': 'gzip' });
+      return method === 'HEAD' ? res.end() : answer.pipe(createGzip()).pipe(res);
+    });
+    req.pipe(forwarded);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  return {
+    endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    async close() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
 
 describe('S3Disk', () => {
   describe('uploads', () => {
@@ -675,6 +705,24 @@ describe('S3Disk', () => {
       // Metadata is still readable, and a plain object is unaffected
       expect((await disk.stat('logs/app.log.gz')).size).toBe(5);
       expect(await disk.getText('logs/app.log')).toBe('plain');
+    });
+
+    it('reads a file as stored through a proxy that compresses responses', async () => {
+      const proxy = await compressingProxy(fake.port);
+      try {
+        const disk = s3({ endpoint: proxy.endpoint });
+        const report = JSON.stringify(Array.from({ length: 200 }, (_, id) => ({ id })));
+        await disk.put('reports/cats.json', report);
+
+        expect((await disk.stat('reports/cats.json')).size).toBe(report.length);
+        const download = await disk.get('reports/cats.json');
+        expect(download.size).toBe(report.length);
+        download.body.destroy();
+        expect(await disk.getText('reports/cats.json')).toBe(report);
+        expect((await disk.copy('reports/cats.json', 'reports/copy.json')).size).toBe(report.length);
+      } finally {
+        await proxy.close();
+      }
     });
   });
 
