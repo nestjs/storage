@@ -71,7 +71,17 @@ export abstract class StorageDisk {
   // ---------------------------------------------------------------------------------------
   // What a disk implements. Keys and options arrive validated, and a signal not yet aborted.
 
-  /** Writes the whole body, then makes it visible at `key` at once, replacing any file there. */
+  /**
+   * Whether `writeObject()` honors `ifNotExists`, checking the key and writing the file in one
+   * step. `put()` refuses the option on a disk that doesn't say so, rather than let it replace
+   * a file.
+   */
+  protected readonly supportsIfNotExists: boolean = false;
+
+  /**
+   * Writes the whole body, then makes it visible at `key` at once, replacing any file there. With
+   * `ifNotExists`, throws `StorageFileExistsError` instead of replacing one.
+   */
   protected abstract writeObject(
     key: string,
     body: AsyncIterable<Buffer>,
@@ -133,10 +143,16 @@ export abstract class StorageDisk {
   // ---------------------------------------------------------------------------------------
   // The API
 
-  /** Stores `body` at `key`, replacing what was there. Readers see the old file or the new one, never a partial one. */
+  /**
+   * Stores `body` at `key`, replacing what was there unless `ifNotExists` is set. Readers see the
+   * old file or the new one, never a partial one.
+   */
   async put(key: string, body: StorageBody, options: StoragePutOptions = {}): Promise<StorageWriteResult> {
     assertValidKey(key);
     const file = normalizePut(key, body, options);
+    if (file.ifNotExists && !this.supportsIfNotExists) {
+      throw new StorageError(`${this.constructor.name} doesn't support put() with \`ifNotExists\``);
+    }
     const chunks = abortable(checkLength(toChunks(body), file.contentLength), options.signal);
     return this.writeObject(key, chunks, file);
   }
@@ -366,7 +382,11 @@ function normalizePut(key: string, body: StorageBody, options: StoragePutOptions
   }
   contentLength ??= inMemory;
 
-  return { ...file, contentLength };
+  if (options.ifNotExists !== undefined && typeof options.ifNotExists !== 'boolean') {
+    throw new TypeError('put(): `ifNotExists` must be a boolean');
+  }
+
+  return { ...file, contentLength, ...(options.ifNotExists ? { ifNotExists: true } : {}) };
 }
 
 function normalizeMetadata(metadata: Record<string, string> | undefined, method: string): Record<string, string> {

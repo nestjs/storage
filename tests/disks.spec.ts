@@ -15,6 +15,7 @@ import {
   StorageBodyLengthError,
   StorageDisk,
   StorageError,
+  StorageFileExistsError,
   StorageFileNotFoundError,
   StorageInvalidKeyError,
   StorageRangeNotSatisfiableError,
@@ -214,6 +215,62 @@ describe.each(disks)('%s', (name, create) => {
       expect(await disk.exists('missing.txt')).toBe(false);
       await disk.put('present.txt', 'x');
       expect(await disk.exists('present.txt')).toBe(true);
+    });
+  });
+
+  describe('put with ifNotExists', () => {
+    it('creates a file, metadata included', async () => {
+      const result = await disk.put('new/a.txt', 'one', { ifNotExists: true, metadata: { v: '1' } });
+
+      expect(result).toMatchObject({ key: 'new/a.txt', size: 3, contentType: 'text/plain; charset=utf-8' });
+      expect(await disk.getText('new/a.txt')).toBe('one');
+      expect(await disk.stat('new/a.txt')).toMatchObject({ etag: result.etag, metadata: { v: '1' } });
+    });
+
+    it('fails with StorageFileExistsError (status 409) when the key is taken, and leaves the file as it was', async () => {
+      await disk.put('a.txt', 'one', { metadata: { v: '1' }, cacheControl: 'no-store' });
+      const before = await disk.stat('a.txt');
+
+      const error = await errorOf(disk.put('a.txt', 'two', { ifNotExists: true, metadata: { v: '2' } }));
+
+      expect(error).toBeInstanceOf(StorageFileExistsError);
+      expect(error).toMatchObject({ status: 409, key: 'a.txt' });
+      expect(await disk.getText('a.txt')).toBe('one');
+      expect(await disk.stat('a.txt')).toEqual(before);
+    });
+
+    it('lets exactly one of several concurrent calls create the file, with its own metadata', async () => {
+      const results = await Promise.allSettled(
+        Array.from({ length: 20 }, (_, i) =>
+          disk.put('race/a.txt', `writer ${i}`, { ifNotExists: true, metadata: { writer: String(i) } }),
+        ),
+      );
+
+      const winners = results.flatMap((result, i) => (result.status === 'fulfilled' ? [i] : []));
+      expect(winners).toHaveLength(1);
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          expect(result.reason).toBeInstanceOf(StorageFileExistsError);
+        }
+      }
+      expect(await disk.getText('race/a.txt')).toBe(`writer ${winners[0]}`);
+      expect((await disk.stat('race/a.txt')).metadata).toEqual({ writer: String(winners[0]) });
+    });
+
+    it('creates the file again once it is deleted, and false still replaces it', async () => {
+      await disk.put('a.txt', 'one', { ifNotExists: true });
+      await disk.delete('a.txt');
+      await disk.put('a.txt', 'two', { ifNotExists: true });
+      expect(await disk.getText('a.txt')).toBe('two');
+
+      await disk.put('a.txt', 'three', { ifNotExists: false });
+      expect(await disk.getText('a.txt')).toBe('three');
+    });
+
+    it('refuses a value that is not a boolean', async () => {
+      await expect(disk.put('a.txt', 'x', { ifNotExists: 'yes' as never })).rejects.toThrow(
+        'put(): `ifNotExists` must be a boolean',
+      );
     });
   });
 

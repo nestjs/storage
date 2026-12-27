@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream, mkdirSync, realpathSync, type BigIntStats, type Stats } from 'node:fs';
 import {
   copyFile,
+  link,
   lstat,
   mkdir,
   open,
@@ -19,6 +20,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { contentTypeFromKey } from '../utils/content-type.util.js';
 import { assertValidKey } from '../utils/keys.util.js';
+import { StorageFileExistsError } from '../errors/storage-file-exists.error.js';
 import { StorageFileNotFoundError } from '../errors/storage-file-not-found.error.js';
 import { StorageInvalidKeyError } from '../errors/storage-invalid-key.error.js';
 import { StorageKeyConflictError } from '../errors/storage-key-conflict.error.js';
@@ -39,6 +41,9 @@ import { compareKeys, decodeCursor, encodeCursor } from './in-memory.disk.js';
 
 /** Temp files and metadata live here, inside the root, so a rename never crosses file systems. */
 const INTERNAL_DIR = '.nest-storage';
+
+/** What `link()` reports on a file system without hard links: exFAT and FAT, some network mounts. */
+const NO_HARD_LINKS = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM']);
 
 /**
  * What a sidecar holds: what the file name can't tell. Its name is the version key of the file it
@@ -70,6 +75,7 @@ interface Sidecar {
  *   last write renamed over the key wins, with its metadata, as on the other disks.
  */
 export class LocalDisk extends StorageDisk {
+  protected override readonly supportsIfNotExists = true;
   readonly root: string;
   private readonly realRoot: string;
   private readonly tmpDir: string;
@@ -136,7 +142,7 @@ export class LocalDisk extends StorageDisk {
       await handle.close();
       handle = undefined;
 
-      await this.commit(key, tmp, target, version, sidecarOf(key, file));
+      await this.commit(key, tmp, target, version, sidecarOf(key, file), file.ifNotExists);
       return { key, size, contentType: file.contentType, etag: etagOf(stats) };
     } catch (error) {
       await handle?.close().catch(() => undefined);
@@ -195,15 +201,22 @@ export class LocalDisk extends StorageDisk {
    * versions no longer readable are removed. Each version has its own sidecar, so whichever of
    * several concurrent writes is renamed last, its sidecar is there, and a crash in between
    * leaves the old file with its own. On Windows, a rename onto a file another process has open
-   * can fail (EPERM); that is untested.
+   * can fail (EPERM); that is untested. With `ifNotExists`, it fails when the key is taken.
    */
-  private async commit(key: string, file: string, target: string, version: string, sidecar: Sidecar | undefined) {
+  private async commit(
+    key: string,
+    file: string,
+    target: string,
+    version: string,
+    sidecar: Sidecar | undefined,
+    ifNotExists = false,
+  ) {
     await this.ensureParent(key, target);
 
     const metaPath =
       sidecar && (await this.writeSidecar(key, version, { ...sidecar, from: relative(this.realRoot, file) }));
     try {
-      await this.place(key, file, target);
+      await (ifNotExists ? this.placeNew(key, file, target) : this.place(key, file, target));
     } catch (error) {
       if (metaPath) {
         await rm(metaPath, { force: true });
@@ -303,6 +316,46 @@ export class LocalDisk extends StorageDisk {
         }
       }
     }
+  }
+
+  /**
+   * Puts `file` at the key only when nothing is there. A rename would replace a file, so this adds
+   * a hard link, which fails when the name is taken, then removes the temp name. The link is the
+   * same file, so its version doesn't change. No fallback without hard links: a check before a
+   * rename can miss a concurrent write, and creating the file in place shows readers part of it.
+   */
+  private async placeNew(key: string, file: string, target: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await link(file, target);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== undefined && NO_HARD_LINKS.has(code)) {
+          throw new StorageError(
+            `put() with \`ifNotExists\` needs hard links, which the file system of "${this.root}" doesn't allow`,
+            { cause: error },
+          );
+        }
+
+        if (code === 'EEXIST') {
+          const stats = await lstat(target).catch(() => undefined);
+          if (stats && !stats.isDirectory()) {
+            throw new StorageFileExistsError(key);
+          }
+          if (attempt === 3 || (stats && !(await removeIfEmpty(target)))) {
+            throw conflictOr(error, key);
+          }
+        } else if (code === 'ENOENT' && attempt < 3) {
+          await this.ensureParent(key, target);
+        } else {
+          throw conflictOr(error, key);
+        }
+      }
+    }
+
+    // The file is written: a temp name that can't be removed must not read as a failed write
+    await rm(file, { force: true }).catch(() => undefined);
   }
 
   // --- reads ---------------------------------------------------------------------------

@@ -67,6 +67,13 @@ export interface StoragePutOptions extends StorageSignalOptions {
    * `StorageBodyLengthError` and nothing is written. S3 uses it to size multipart parts.
    */
   contentLength?: number;
+  /**
+   * Only create the file: when the key is taken, fail with `StorageFileExistsError` and leave the
+   * file there as it was. Of several calls at once, one creates it. `S3Disk` needs a store that
+   * supports `If-None-Match: *` on writes (Amazon S3, Cloudflare R2, MinIO), and `LocalDisk` a
+   * file system with hard links. Default `false`: replace the file.
+   */
+  ifNotExists?: boolean;
   /** Aborts the write; nothing is written. */
   signal?: AbortSignal;
 }
@@ -173,5 +180,7 @@ export interface StorageObjectWrite {
   contentLength?: number;
   /** Whether the caller set `contentType` (a local disk stores only what it can't infer). */
   explicitContentType: boolean;
+  /** Set only on a disk with `supportsIfNotExists`: throw `StorageFileExistsError` when the key is taken. */
+  ifNotExists?: boolean;
   signal?: AbortSignal;
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import { StorageError } from '../errors/storage.error.js';
+import { StorageFileExistsError } from '../errors/storage-file-exists.error.js';
 import { StorageFileNotFoundError } from '../errors/storage-file-not-found.error.js';
 import { StorageMultipartUploadError } from '../errors/storage-multipart-upload.error.js';
 import { StorageRangeNotSatisfiableError } from '../errors/storage-range-not-satisfiable.error.js';
@@ -60,6 +61,8 @@ interface RequestInit {
   notFoundKey?: string;
   /** S3 may answer 200 and still report an error in the body: checked before a retry is decided. */
   errorInBody?: boolean;
+  /** Only create the object (`If-None-Match: *`): the disk key to name in a `StorageFileExistsError`. */
+  createKey?: string;
   signal?: AbortSignal;
 }
 
@@ -68,6 +71,7 @@ interface RequestInit {
  * Storage's interoperability API), over `fetch` with Signature Version 4 on `node:crypto`.
  */
 export class S3Disk extends StorageDisk {
+  protected override readonly supportsIfNotExists = true;
   readonly bucket: string;
   readonly region: string;
   private readonly endpoint: URL;
@@ -189,6 +193,7 @@ export class S3Disk extends StorageDisk {
           key: fullKey,
           headers: { ...headers, 'content-length': String(data.length) },
           body: data,
+          createKey: file.ifNotExists ? key : undefined,
           signal: file.signal,
         });
         return { key, size: data.length, contentType: file.contentType, etag: res.headers.get('etag') ?? undefined };
@@ -281,7 +286,13 @@ export class S3Disk extends StorageDisk {
       }
 
       const uploaded = etags.map((etag, i) => ({ partNumber: i + 1, etag }));
-      const etag = await this.completeUpload(fullKey, uploadId, uploaded, file.signal);
+      const etag = await this.completeUpload(
+        fullKey,
+        uploadId,
+        uploaded,
+        file.signal,
+        file.ifNotExists ? key : undefined,
+      );
 
       return { key, size, contentType: file.contentType, etag };
     } catch (error) {
@@ -490,6 +501,7 @@ export class S3Disk extends StorageDisk {
     uploadId: string,
     parts: StorageUploadedPart[],
     signal: AbortSignal | undefined,
+    createKey?: string,
   ): Promise<string | undefined> {
     const xml =
       '<CompleteMultipartUpload>' +
@@ -508,6 +520,7 @@ export class S3Disk extends StorageDisk {
       headers: { 'content-type': 'application/xml' },
       body: Buffer.from(xml),
       errorInBody: true,
+      createKey,
       signal,
     });
     return xmlText(await res.text(), 'ETag');
@@ -779,6 +792,7 @@ export class S3Disk extends StorageDisk {
   private async send(init: RequestInit): Promise<Response> {
     const url = this.objectUrl(init.key, init.query ?? []);
     const payloadHash = init.body ? sha256Hex(init.body) : EMPTY_SHA256;
+    let unanswered: StorageServiceError | undefined;
 
     for (let attempt = 1; ; attempt++) {
       // Before signing, so an aborted call never fetches credentials or reaches the store
@@ -790,7 +804,14 @@ export class S3Disk extends StorageDisk {
         error = caught;
       }
 
-      if (attempt >= this.retry.attempts || !isRetryable(error) || init.signal?.aborted) {
+      if (init.createKey !== undefined && isPreconditionFailed(error)) {
+        throw unanswered ? maybeCreated(unanswered) : new StorageFileExistsError(init.createKey, { cause: error });
+      }
+      if (mayHaveSucceeded(error)) {
+        unanswered = error;
+      }
+
+      if (attempt >= this.retry.attempts || !isRetryable(error, init) || init.signal?.aborted) {
         throw error;
       }
       if (this.retry.retryIf && !this.retry.retryIf(error, attempt)) {
@@ -805,7 +826,11 @@ export class S3Disk extends StorageDisk {
     const headers = signRequest({
       method: init.method,
       url,
-      headers: { ...init.headers, 'x-amz-content-sha256': payloadHash },
+      headers: {
+        ...init.headers,
+        ...(init.createKey === undefined ? {} : { 'if-none-match': '*' }),
+        'x-amz-content-sha256': payloadHash,
+      },
       payloadHash,
       credentials: await this.credentials(),
       region: this.region,
@@ -984,11 +1009,46 @@ function throwIfErrorDocument(xml: string, operation: string, res: Response) {
   }
 }
 
-function isRetryable(error: unknown): boolean {
+/** The answer to `If-None-Match: *` when the key is taken; CompleteMultipartUpload may put it in a 200's body. */
+function isPreconditionFailed(error: unknown): boolean {
+  return error instanceof StorageServiceError && (error.upstreamStatus === 412 || error.code === 'PreconditionFailed');
+}
+
+/** Whether the store may have done the write and only its answer was lost. Throttling refuses it up front. */
+function mayHaveSucceeded(error: unknown): error is StorageServiceError {
+  return (
+    error instanceof StorageServiceError &&
+    (error.code === 'NetworkError' ||
+      error.code === 'Timeout' ||
+      ((error.upstreamStatus ?? 0) >= 500 && error.code !== 'SlowDown'))
+  );
+}
+
+/**
+ * A retry found the key taken after an attempt that got no clear answer: the file there may be the
+ * one that attempt wrote, or someone else's. Reported as the lost answer, never as "already exists".
+ */
+function maybeCreated(unanswered: StorageServiceError): StorageServiceError {
+  return new StorageServiceError({
+    operation: unanswered.operation,
+    code: unanswered.code,
+    message:
+      'the key is taken, maybe by this call: an earlier attempt got no clear answer and may have written the file',
+    upstreamStatus: unanswered.upstreamStatus,
+    requestId: unanswered.requestId,
+    cause: unanswered,
+  });
+}
+
+function isRetryable(error: unknown, init: RequestInit): boolean {
   if (!(error instanceof StorageServiceError)) {
     return false;
   }
   if (error.code === 'NetworkError' || error.code === 'Timeout') {
+    return true;
+  }
+  // A concurrent delete got in the way. S3 wants a multipart upload started over, not completed again
+  if (error.code === 'ConditionalRequestConflict' && init.operation === 'PutObject') {
     return true;
   }
   return (

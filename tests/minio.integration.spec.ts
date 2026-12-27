@@ -110,6 +110,21 @@ describe.skipIf(!minio)('S3Disk against MinIO', () => {
     expect((await disk.getBuffer('big.bin')).equals(data)).toBe(true);
   });
 
+  it('creates a file only when the key is free, in one request and in parts', async () => {
+    for (const [key, size] of [
+      ['once/small.bin', 10],
+      ['once/big.bin', 6 * 1024 * 1024],
+    ] as const) {
+      const first = Buffer.alloc(size, 1);
+      await disk.put(key, first, { ifNotExists: true });
+      await expect(disk.put(key, Buffer.alloc(size, 2), { ifNotExists: true })).rejects.toMatchObject({
+        name: 'StorageFileExistsError',
+        key,
+      });
+      expect((await disk.getBuffer(key)).equals(first)).toBe(true);
+    }
+  });
+
   it('presigns downloads and uploads', async () => {
     const upload = await disk.signedUpload('incoming/p.png', { contentType: 'image/png', contentLength: 4 });
     const { 'content-length': _, ...headers } = upload.headers;

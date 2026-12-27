@@ -14,18 +14,27 @@ import {
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
-import { LocalDisk, StorageFileNotFoundError, StorageInvalidKeyError, StorageKeyConflictError } from '../lib/index.js';
+import { link, open, rename, unlink, type FileHandle } from 'node:fs/promises';
+import {
+  LocalDisk,
+  StorageFileExistsError,
+  StorageFileNotFoundError,
+  StorageInvalidKeyError,
+  StorageKeyConflictError,
+} from '../lib/index.js';
 import { StorageError } from '../lib/errors/storage.error.js';
 
 // Passes through, so a test can run something between a write's ensureParent() and its rename,
 // or after a delete's unlink
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) };
+  return { ...actual, link: vi.fn(actual.link), rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) };
 });
-const { rename: realRename, unlink: realUnlink } =
-  await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+const {
+  link: realLink,
+  rename: realRename,
+  unlink: realUnlink,
+} = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
 
 const made: string[] = [];
 const tempDir = (label: string) => {
@@ -379,6 +388,55 @@ describe('LocalDisk', () => {
       await expect(disk.put('avatars/b.png', 'b')).rejects.toBeInstanceOf(StorageKeyConflictError);
       expect(await disk.getText('avatars')).toBe('file');
       expect(readdirSync(join(root, '.nest-storage', 'tmp'))).toEqual([]);
+    });
+  });
+
+  describe('put with ifNotExists', () => {
+    const internal = (dir: string) => readdirSync(join(root, '.nest-storage', dir));
+
+    it('leaves no temp file or sidecar behind when the key is taken', async () => {
+      await disk.put('a.txt', 'one');
+      await expect(disk.put('a.txt', 'two', { ifNotExists: true, metadata: { v: '2' } })).rejects.toBeInstanceOf(
+        StorageFileExistsError,
+      );
+      expect(internal('tmp')).toEqual([]);
+      expect(internal('meta')).toEqual([]);
+
+      await disk.put('b.txt', 'one', { ifNotExists: true });
+      expect(internal('tmp')).toEqual([]);
+    });
+
+    it.each(['ENOTSUP', 'EPERM'])('fails and writes nothing where hard links fail with %s', async (code) => {
+      vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+
+      const error = await disk.put('a.txt', 'x', { ifNotExists: true, metadata: { v: '1' } }).catch((e) => e);
+
+      expect(error).toMatchObject({ name: 'StorageError', cause: { code } });
+      expect(error.message).toContain('needs hard links');
+      expect(await disk.exists('a.txt')).toBe(false);
+      expect(internal('tmp')).toEqual([]);
+      expect(internal('meta')).toEqual([]);
+    });
+
+    it('is a conflict when the key is a directory of other keys, but takes the place of an empty one', async () => {
+      await disk.put('a/b.txt', 'x');
+      await expect(disk.put('a', 'x', { ifNotExists: true })).rejects.toBeInstanceOf(StorageKeyConflictError);
+      await expect(disk.put('a/b.txt/c', 'x', { ifNotExists: true })).rejects.toBeInstanceOf(StorageKeyConflictError);
+
+      mkdirSync(join(root, 'empty'));
+      await disk.put('empty', 'file', { ifNotExists: true });
+      expect(await disk.getText('empty')).toBe('file');
+    });
+
+    it('creates the directory again when a concurrent delete removed it', async () => {
+      await disk.put('avatars/a.png', 'a');
+      vi.mocked(link).mockImplementationOnce(async (from, to) => {
+        await disk.delete('avatars/a.png');
+        return realLink(from, to);
+      });
+
+      await disk.put('avatars/b.png', 'b', { ifNotExists: true });
+      expect(await disk.getText('avatars/b.png')).toBe('b');
     });
   });
 

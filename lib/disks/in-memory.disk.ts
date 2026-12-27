@@ -1,6 +1,7 @@
 import type { InMemoryDiskOptions } from '../interfaces/disk-options.interface.js';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { StorageFileExistsError } from '../errors/storage-file-exists.error.js';
 import { StorageFileNotFoundError } from '../errors/storage-file-not-found.error.js';
 import { StorageRangeNotSatisfiableError } from '../errors/storage-range-not-satisfiable.error.js';
 import { resolveRange, StorageDisk } from './storage.disk.js';
@@ -23,6 +24,7 @@ interface StoredObject {
  * S3's range and listing semantics, metadata, public and (app-served) signed URLs.
  */
 export class InMemoryDisk extends StorageDisk {
+  protected override readonly supportsIfNotExists = true;
   private readonly objects = new Map<string, StoredObject>();
 
   constructor(options: InMemoryDiskOptions = {}) {
@@ -46,6 +48,11 @@ export class InMemoryDisk extends StorageDisk {
     const chunks: Buffer[] = [];
     for await (const chunk of body) {
       chunks.push(chunk);
+    }
+
+    // After the body is read: nothing can take the key between this check and the write
+    if (file.ifNotExists && this.objects.has(key)) {
+      throw new StorageFileExistsError(key);
     }
 
     const data = Buffer.concat(chunks);

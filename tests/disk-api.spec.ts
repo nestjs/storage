@@ -507,6 +507,24 @@ describe('a custom disk extending StorageDisk', () => {
     });
   });
 
+  it('refuses ifNotExists unless the disk says it supports it, and writes nothing', async () => {
+    const disk = new MapDisk();
+    const error = await errorOf(() => disk.put('a.txt', 'x', { ifNotExists: true }));
+
+    expect(error).toBeInstanceOf(StorageError);
+    expect(error).toMatchObject({ message: "MapDisk doesn't support put() with `ifNotExists`" });
+    expect(disk.calls).toEqual([]);
+
+    class CreatingDisk extends MapDisk {
+      protected override readonly supportsIfNotExists = true;
+    }
+    const creating = new CreatingDisk();
+    await creating.put('a.txt', 'x', { ifNotExists: true });
+    await creating.put('b.txt', 'x');
+    expect(creating.files.get('a.txt')!.file.ifNotExists).toBe(true);
+    expect(creating.files.get('b.txt')!.file.ifNotExists).toBeUndefined();
+  });
+
   it('moves by copying then deleting the source, unless it overrides moveObject()', async () => {
     const disk = new MapDisk();
     await disk.put('from.txt', 'x');

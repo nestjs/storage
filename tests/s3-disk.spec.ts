@@ -234,6 +234,22 @@ describe('S3Disk', () => {
       expect(ops().at(-1)).toBe('DELETE big/x.bin?uploadId');
     });
 
+    it('creates a multipart file only when the key is free, and discards the parts otherwise', async () => {
+      const disk = s3({ multipart: { partSize: 5 * MiB } });
+      const data = bytes(6 * MiB);
+      await disk.put('big/new.bin', data, { ifNotExists: true });
+      expect(fake.object('big/new.bin')!.data.equals(data)).toBe(true);
+
+      const error = await errorOf(() => disk.put('big/new.bin', bytes(6 * MiB, 2), { ifNotExists: true }));
+
+      expect(error).toMatchObject({ name: 'StorageFileExistsError', key: 'big/new.bin' });
+      expect(fake.object('big/new.bin')!.data.equals(data)).toBe(true);
+      expect(fake.uploads.size).toBe(0);
+      // Stores check the condition when the upload completes, not when it is created
+      const conditional = fake.requests.filter((r) => r.headers['if-none-match'] !== undefined);
+      expect(conditional.map((r) => `${r.method} ${Object.keys(r.query)}`)).toEqual(['POST uploadId', 'POST uploadId']);
+    });
+
     it('sizes parts from contentLength, and refuses a body that differs from it', async () => {
       const disk = s3({ multipart: { partSize: 5 * MiB } });
       await expect(

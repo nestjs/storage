@@ -200,7 +200,7 @@ export class FakeS3 {
       return this.uploadPart(res, q, body);
     }
     if (method === 'POST' && q.uploadId) {
-      return this.complete(res, bucket, key, q.uploadId, body);
+      return this.complete(req, res, bucket, key, q.uploadId, body);
     }
     if (method === 'GET' && q.uploadId) {
       return this.listParts(res, q);
@@ -371,6 +371,15 @@ export class FakeS3 {
   private put(req: IncomingMessage, res: ServerResponse, bucket: string, key: string, body: Buffer) {
     if (req.headers['content-length'] === undefined) {
       return this.error(res, 411, 'MissingContentLength', 'length required');
+    }
+
+    if (req.headers['if-none-match'] === '*' && this.objects.has(`${bucket}/${key}`)) {
+      return this.error(
+        res,
+        412,
+        'PreconditionFailed',
+        'At least one of the pre-conditions you specified did not hold',
+      );
     }
 
     const etag = `"${md5(body)}"`;
@@ -573,7 +582,7 @@ export class FakeS3 {
     );
   }
 
-  private complete(res: ServerResponse, bucket: string, key: string, id: string, body: Buffer) {
+  private complete(req: IncomingMessage, res: ServerResponse, bucket: string, key: string, id: string, body: Buffer) {
     const upload = this.uploads.get(id);
     if (!upload) {
       return this.error(res, 404, 'NoSuchUpload', 'no such upload');
@@ -602,6 +611,15 @@ export class FakeS3 {
         return this.error(res, 400, 'EntityTooSmall', 'part too small');
       }
       datas.push(stored.data);
+    }
+
+    if (req.headers['if-none-match'] === '*' && this.objects.has(`${bucket}/${key}`)) {
+      return this.error(
+        res,
+        412,
+        'PreconditionFailed',
+        'At least one of the pre-conditions you specified did not hold',
+      );
     }
 
     const data = Buffer.concat(datas);

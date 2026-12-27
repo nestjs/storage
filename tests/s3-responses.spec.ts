@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import {
   S3Disk,
   type S3DiskOptions,
+  StorageFileExistsError,
   StorageFileNotFoundError,
   StorageRangeNotSatisfiableError,
   StorageServiceError,
@@ -314,6 +315,94 @@ describe('S3Disk retries by error code', () => {
       'HEAD /shop/b.txt',
       'DELETE /shop/a.txt',
     ]);
+  });
+});
+
+describe('S3Disk put with ifNotExists', () => {
+  const retry = { attempts: 3, backoff: { delay: 0, jitter: 'none' as const } };
+  const taken = () => s3Error(412, 'PreconditionFailed');
+  const created = () => ok({ etag: '"1"' });
+  const lost = () => Promise.reject(new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }));
+
+  it('sends If-None-Match: * only when asked to', async () => {
+    const { disk: s3, calls } = disk(created);
+    await s3.put('a.txt', 'x', { ifNotExists: true });
+    await s3.put('a.txt', 'x');
+    expect(calls.map((c) => c.headers['if-none-match'])).toEqual(['*', undefined]);
+  });
+
+  it('names the disk key when it is taken, and does not retry', async () => {
+    const { disk: s3, calls } = disk(taken, { retry, prefix: 'tenants/t1/' });
+    const error = await errorOf(s3.put('a.txt', 'x', { ifNotExists: true }));
+
+    expect(error).toBeInstanceOf(StorageFileExistsError);
+    expect(error).toMatchObject({ key: 'a.txt', cause: { upstreamStatus: 412 } });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('creates the file when a retry follows a lost request', async () => {
+    const { disk: s3 } = disk((_call, index) => (index === 0 ? lost() : created()), { retry });
+    await expect(s3.put('a.txt', 'x', { ifNotExists: true })).resolves.toMatchObject({ key: 'a.txt' });
+  });
+
+  it.each([
+    ['a connection error', lost, 'NetworkError'],
+    ['a 500', () => s3Error(500, 'InternalError'), 'InternalError'],
+    ['a bare 502', () => new Response('', { status: 502 }), 'Http502'],
+  ])('does not claim the file exists when %s may have hidden its own write', async (_label, first, code) => {
+    // The last answer before the 412 is a plain refusal: the unclear one before it still counts
+    const answers = [first, () => s3Error(503, 'SlowDown'), taken];
+    const { disk: s3, calls } = disk((_call, index) => answers[index](), { retry });
+    const error = await errorOf(s3.put('a.txt', 'x', { ifNotExists: true }));
+
+    expect(error).toBeInstanceOf(StorageServiceError);
+    expect(error).toMatchObject({ operation: 'PutObject', code, cause: { code } });
+    expect((error as Error).message).toContain('may have written the file');
+    expect(calls).toHaveLength(3);
+  });
+
+  it('says the file exists after a throttled attempt, which wrote nothing', async () => {
+    const { disk: s3 } = disk((_call, index) => (index === 0 ? s3Error(503, 'SlowDown') : taken()), { retry });
+    expect(await errorOf(s3.put('a.txt', 'x', { ifNotExists: true }))).toBeInstanceOf(StorageFileExistsError);
+  });
+
+  it('retries a PutObject that a concurrent delete got in the way of', async () => {
+    const { disk: s3, calls } = disk(
+      (_call, index) => (index === 0 ? s3Error(409, 'ConditionalRequestConflict') : created()),
+      { retry },
+    );
+    await s3.put('a.txt', 'x', { ifNotExists: true });
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each([
+    ['a 412', taken, { name: 'StorageFileExistsError', key: 'big.bin' }],
+    [
+      'an <Error> in a 200',
+      () => xml('<Error><Code>PreconditionFailed</Code></Error>'),
+      { name: 'StorageFileExistsError', key: 'big.bin' },
+    ],
+    [
+      'a 409, which S3 wants the whole upload started over for',
+      () => s3Error(409, 'ConditionalRequestConflict'),
+      { name: 'StorageServiceError', code: 'ConditionalRequestConflict' },
+    ],
+  ])('aborts a multipart upload whose completion answers %s', async (_label, answer, expected) => {
+    const { disk: s3, calls } = disk(
+      ({ method, url }) => {
+        if (method === 'POST' && url.searchParams.has('uploads')) {
+          return xml('<R><UploadId>u1</UploadId></R>');
+        }
+        return method === 'POST' ? answer() : method === 'PUT' ? created() : new Response(null, { status: 204 });
+      },
+      { retry, multipart: { partSize: 5 * MiB } },
+    );
+
+    const error = await errorOf(s3.put('big.bin', Buffer.alloc(6 * MiB), { ifNotExists: true }));
+
+    expect(error).toMatchObject(expected);
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(2);
+    expect(calls.at(-1)!.method).toBe('DELETE');
   });
 });
 
