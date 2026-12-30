@@ -60,7 +60,7 @@
     "@nestjs/platform-fastify": "12.8.0",
     "@nestjs/platform-node": "12.8.0",
     "@nestjs/testing": "12.8.0",
-    "@types/node": "24.19.5",
+    "@types/node": "26.6.12",
     "@types/supertest": "7.2.1",
     "husky": "9.1.7",
     "lint-staged": "17.7.1",
